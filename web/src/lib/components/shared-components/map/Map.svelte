@@ -1,11 +1,88 @@
 <script lang="ts" module>
-  import { addProtocol, setWorkerUrl } from 'maplibre-gl';
+  import { addProtocol, setWorkerUrl, type IControl, type Map as MapLibreMap } from 'maplibre-gl';
   import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
   import { Protocol } from 'pmtiles';
 
   let protocol = new Protocol();
   setWorkerUrl(workerUrl);
   void addProtocol('pmtiles', protocol.tile);
+
+  // Amap base-layer switcher: street / satellite. The style defines the modern
+  // high-DPI street tiles (amap-street) with a separate POI/label overlay
+  // (amap-street-text), plus amap-satellite which carries its own road network.
+  // Switching only toggles visibility, so no setStyle reload and no loss of
+  // the geojson marker layers.
+  type AmapLayerMode = 'street' | 'satellite';
+  const AMAP_LAYER_KEY = 'wb_map_layer_v2';
+
+  function getAmapLayerMode(): AmapLayerMode {
+    try {
+      return localStorage.getItem(AMAP_LAYER_KEY) === 'satellite' ? 'satellite' : 'street';
+    } catch {
+      return 'street';
+    }
+  }
+
+  function applyAmapLayer(map: MapLibreMap, mode: AmapLayerMode) {
+    try {
+      const hasStreet = !!map.getLayer('amap-street');
+      const hasStreetText = !!map.getLayer('amap-street-text');
+      const hasSatellite = !!map.getLayer('amap-satellite');
+      if (mode === 'street') {
+        if (hasSatellite) map.setLayoutProperty('amap-satellite', 'visibility', 'none');
+        if (hasStreet) map.setLayoutProperty('amap-street', 'visibility', 'visible');
+        if (hasStreetText) map.setLayoutProperty('amap-street-text', 'visibility', 'visible');
+      } else {
+        if (hasStreet) map.setLayoutProperty('amap-street', 'visibility', 'none');
+        if (hasStreetText) map.setLayoutProperty('amap-street-text', 'visibility', 'none');
+        if (hasSatellite) map.setLayoutProperty('amap-satellite', 'visibility', 'visible');
+      }
+    } catch {
+      /* style may not be the Amap style; ignore */
+    }
+  }
+
+  function createAmapLayerControl(): IControl {
+    let container: HTMLDivElement;
+    let button: HTMLButtonElement;
+    const paint = () => {
+      const mode = getAmapLayerMode();
+      button.textContent = mode === 'satellite' ? '\u{1F6F0}' : '\u{1F5FA}';
+      button.title = mode === 'satellite' ? '\u5f53\u524d\uff1a\u536b\u661f\u56fe\uff08\u70b9\u51fb\u5207\u8857\u9053\uff09' : '\u5f53\u524d\uff1a\u8857\u9053\u56fe\uff08\u70b9\u51fb\u5207\u536b\u661f\uff09';
+      button.setAttribute('aria-label', '\u5207\u6362\u8857\u9053 / \u536b\u661f\u56fe\u5c42');
+    };
+    return {
+      onAdd(map: MapLibreMap) {
+        container = document.createElement('div');
+        container.className = 'maplibregl-ctrl';
+        container.style.pointerEvents = 'auto';
+        button = document.createElement('button');
+        button.type = 'button';
+        button.style.cssText =
+          'pointer-events:auto;width:30px;height:30px;display:flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid rgba(0,0,0,.12);background:rgba(255,255,255,.92);color:#333;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.18);font-size:15px;line-height:1';
+        paint();
+        button.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const next: AmapLayerMode = getAmapLayerMode() === 'satellite' ? 'street' : 'satellite';
+          try {
+            localStorage.setItem(AMAP_LAYER_KEY, next);
+          } catch {
+            /* ignore */
+          }
+          paint();
+          applyAmapLayer(map, next);
+        });
+        container.appendChild(button);
+        map.on('styledata', () => applyAmapLayer(map, getAmapLayerMode()));
+        applyAmapLayer(map, getAmapLayerMode());
+        return container;
+      },
+      onRemove() {
+        container?.remove();
+      },
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -16,6 +93,7 @@
   import { getPublicConfigQuery } from '#lib/queries/config-public.query.ts';
   import { mapSettings } from '#lib/stores/preferences.store.ts';
   import { getAssetMediaUrl, handlePromiseError } from '#lib/utils.ts';
+  import { gcj2wgs, wgs2gcj } from '#lib/utils/geo-cn.ts';
   import { getMapMarkers, type MapMarkerResponseDto } from '@immich/sdk';
   import { Alert, Container, Icon, Text, Theme, modalManager, themeManager } from '@immich/ui';
   import { mdiCog, mdiImageMultiple, mdiMap, mdiMapMarker } from '@mdi/js';
@@ -97,6 +175,27 @@
     autoFitBounds = true,
   }: Props = $props();
 
+  // Dragging the map continuously fires viewport selections. Debounce those, but let a
+  // cluster click take effect immediately and cancel any pending viewport selection,
+  // otherwise both write to the timeline and the panel ends up with two sets of photos.
+  let selectTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastClusterSelectAt = 0;
+
+  const selectNow = (ids: string[], bbox: SelectionBBox) => {
+    clearTimeout(selectTimer);
+    selectTimer = undefined;
+    lastClusterSelectAt = Date.now();
+    onClusterSelect?.(ids, bbox);
+  };
+
+  const selectLazy = (ids: string[], bbox: SelectionBBox) => {
+    clearTimeout(selectTimer);
+    selectTimer = setTimeout(() => {
+      selectTimer = undefined;
+      onClusterSelect?.(ids, bbox);
+    }, 180);
+  };
+
   // Calculate initial bounds from markers once during initialization
   const initialBounds = (() => {
     if (!autoFitBounds || center || zoom !== undefined || !mapMarkers || mapMarkers.length === 0) {
@@ -105,7 +204,7 @@
 
     const bounds = new LngLatBounds();
     for (const marker of mapMarkers) {
-      bounds.extend([marker.lon, marker.lat]);
+      bounds.extend(wgs2gcj(marker.lon, marker.lat));
     }
     return bounds;
   })();
@@ -126,8 +225,9 @@
       marker.remove();
     }
 
-    center = { lng, lat };
-    marker = new Marker().setLngLat([lng, lat]).addTo(map);
+    const [mapLng, mapLat] = wgs2gcj(lng, lat);
+    center = { lng: mapLng, lat: mapLat };
+    marker = new Marker().setLngLat([mapLng, mapLat]).addTo(map);
   }
 
   function handleAssetClick(assetId: string, map: Map | null) {
@@ -143,7 +243,7 @@
     }
 
     const mapSource = map.getSource('geojson') as GeoJSONSource;
-    const leaves = await mapSource.getClusterLeaves(clusterId, 10_000, 0);
+    const leaves = await mapSource.getClusterLeaves(clusterId, 1_000_000, 0);
     const ids = leaves.map((leaf) => leaf.properties?.id as string);
 
     if (onClusterSelect && ids.length > 1) {
@@ -161,11 +261,16 @@
         north = Math.max(north, latitude);
       }
 
-      const bbox = { west, south, east, north };
-      onClusterSelect(ids, bbox);
+      // Feature coordinates are in GCJ-02; the timeline API queries WGS-84 assets.
+      const [westWgs, southWgs] = gcj2wgs(west, south);
+      const [eastWgs, northWgs] = gcj2wgs(east, north);
+      const bbox = { west: westWgs, south: southWgs, east: eastWgs, north: northWgs };
+      selectNow(ids, bbox);
       return;
     }
 
+    clearTimeout(selectTimer);
+    selectTimer = undefined;
     onSelect(ids);
   }
 
@@ -175,7 +280,8 @@
     }
 
     const { lng, lat } = event.lngLat;
-    onClickPoint({ lng, lat });
+    const [wgsLng, wgsLat] = gcj2wgs(lng, lat);
+    onClickPoint({ lng: wgsLng, lat: wgsLat });
 
     if (marker) {
       marker.remove();
@@ -191,7 +297,7 @@
   const asFeature = (marker: MapMarkerResponseDto): FeaturePoint => {
     return {
       type: 'Feature',
-      geometry: { type: 'Point', coordinates: [marker.lon, marker.lat] },
+      geometry: { type: 'Point', coordinates: wgs2gcj(marker.lon, marker.lat) },
       properties: {
         id: marker.id,
         city: marker.city,
@@ -204,9 +310,10 @@
   const asMarker = (feature: Feature<Geometry, GeoJsonProperties>): MapMarkerResponseDto => {
     const featurePoint = feature as FeaturePoint;
     const coords = LngLat.convert(featurePoint.geometry.coordinates as [number, number]);
+    const [lon, lat] = gcj2wgs(coords.lng, coords.lat);
     return {
-      lat: coords.lat,
-      lon: coords.lng,
+      lat,
+      lon,
       id: featurePoint.properties.id,
       city: featurePoint.properties.city,
       state: featurePoint.properties.state,
@@ -300,6 +407,8 @@
 
   onDestroy(() => {
     abortController?.abort();
+    clearTimeout(selectTimer);
+    void queryClient.cancelQueries({ queryKey: QueryKeys.mapMarkers() });
   });
 
   $effect(() => {
@@ -349,18 +458,43 @@
     const showAll = east - west >= 360;
     const visibleIds = showAll
       ? mapMarkers.map(({ id }) => id)
-      : mapMarkers.filter(({ lon, lat }) => bounds.contains([lon, lat])).map(({ id }) => id);
+      : mapMarkers
+          .filter(({ lon, lat }) => {
+            const [mapLng, mapLat] = wgs2gcj(lon, lat);
+            return bounds.contains([mapLng, mapLat]);
+          })
+          .map(({ id }) => id);
 
+    const [westWgs, southWgs] = showAll ? [-180, -90] : gcj2wgs(west, bounds.getSouth());
+    const [eastWgs, northWgs] = showAll ? [180, 90] : gcj2wgs(east, bounds.getNorth());
     const bbox: SelectionBBox = {
-      west: showAll ? -180 : west,
-      south: showAll ? -90 : bounds.getSouth(),
-      east: showAll ? 180 : east,
-      north: showAll ? 90 : bounds.getNorth(),
+      west: westWgs,
+      south: southWgs,
+      east: eastWgs,
+      north: northWgs,
     };
-    onClusterSelect(visibleIds, bbox);
+    selectLazy(visibleIds, bbox);
   };
 
+  // Keep pushing the guard timestamp while the asset viewer is open. Closing the
+  // viewer resizes the map and fires a moveend; without this the viewport reselect
+  // would overwrite the panel the user had open before opening a photo.
+  $effect(() => {
+    if (assetViewerManager.isViewing) {
+      lastClusterSelectAt = Date.now();
+      const timer = setInterval(() => {
+        lastClusterSelectAt = Date.now();
+      }, 60);
+      return () => clearInterval(timer);
+    }
+  });
+
   const handleMoveEnd = () => {
+    // Opening the panel resizes the map and fires moveend; do not let that overwrite
+    // the cluster the user just selected.
+    if (Date.now() - lastClusterSelectAt < 1200) {
+      return;
+    }
     if (viewportGridActive && !assetViewerManager.isViewing) {
       handleViewportSelect();
     }
@@ -390,6 +524,9 @@
       event.on('moveend', handleMoveEnd);
       if (!simplified) {
         event.addControl(new GlobeControl(), 'top-left');
+      }
+      if (!simplified) {
+        event.addControl(createAmapLayerControl(), 'top-right');
       }
     }}
     bind:map
@@ -440,7 +577,7 @@
           features: mapMarkers?.map((marker) => asFeature(marker)) ?? [],
         }}
         id="geojson"
-        cluster={{ radius: 35, maxZoom: 18 }}
+        cluster={{ radius: 80, maxZoom: 20 }}
       >
         <MarkerLayer
           applyToClusters
